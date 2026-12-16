@@ -35,8 +35,10 @@ public final class ProtectedApps {
             "com.android.bluetooth", // Bluetooth
             "com.android.externalstorage", // External Storage
             "com.google.android.providers.media.module", // Media Module
-            "com.miui.miwallpaper", // MIUI Wallpaper
-            "com.android.camera" // Camera
+            "com.android.camera", // Camera
+            "com.sec.android.app.launcher", // TouchWiz / S6 home
+            "com.samsung.android.app.omcagent", // Samsung CSC/OMC
+            "com.sec.android.daemonapp" // Samsung daemon
     ));
 
     /**

@@ -1,5 +1,10 @@
 <resources>
-    <string name="app_name" translatable="false">Appzuku</string>
+    <string name="app_name" translatable="false">PhantomKill</string>
+    <string name="accessibility_service_description">
+    PhantomKill monitors which app is in the foreground to automatically
+    free RAM when you open heavy apps like TikTok, games, or Chrome.
+    No personal data is read or stored.
+    </string>
 
     <string name="tile_kill_app_label">Kill App</string>
     <string name="tile_kill_app_subtitle">Kills foreground app</string>

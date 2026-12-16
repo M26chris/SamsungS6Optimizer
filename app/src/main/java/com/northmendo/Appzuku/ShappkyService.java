@@ -122,16 +122,27 @@ public class ShappkyService extends Service {
     }
 
     private int getCurrentRamUsagePercent() {
+        long totalRam = 0;
+        long availableRam = 0;
+
         try (java.io.RandomAccessFile reader = new java.io.RandomAccessFile("/proc/meminfo", "r")) {
-            String load = reader.readLine();
-            long totalRam = Long.parseLong(load.replaceAll("\\D+", ""));
-            load = reader.readLine(); // Free
-            load = reader.readLine(); // Available
-            long availableRam = Long.parseLong(load.replaceAll("\\D+", ""));
-            return (int) ((totalRam - availableRam) * 100 / totalRam);
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("MemTotal:")) {
+                    totalRam = Long.parseLong(line.replaceAll("\\D+", ""));
+                } else if (line.startsWith("MemAvailable:")) {
+                    availableRam = Long.parseLong(line.replaceAll("\\D+", ""));
+                    break;
+                }
+            }
         } catch (IOException | NumberFormatException e) {
             return 0;
         }
+
+        if (totalRam <= 0) {
+            return 0;
+        }
+        return (int) ((totalRam - availableRam) * 100 / totalRam);
     }
 
     @Override

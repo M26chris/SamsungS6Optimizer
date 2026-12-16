@@ -33,8 +33,8 @@ public final class AppConstants {
         public static final int NOTIFICATION_ID_KILL = 2;
 
         // Notification Channels
-        public static final String CHANNEL_ID_SERVICE = "AppzukuChannel";
-        public static final String CHANNEL_ID_ACTIONS = "AppzukuActions";
+        public static final String CHANNEL_ID_SERVICE = "PhantomKillChannel";
+        public static final String CHANNEL_ID_ACTIONS = "PhantomKillActions";
 
         // Sort Modes
         public static final int SORT_MODE_DEFAULT = 0;
@@ -57,4 +57,31 @@ public final class AppConstants {
                         androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO,
                         androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_YES
         };
+
+        // ─── Samsung Galaxy S6 Specific ───────────────────────────────────────
+
+        // S6 RAM thresholds (MB)
+        public static final int S6_TOTAL_RAM_MB = 3000;
+        public static final int S6_SAFE_FREE_RAM_MB = 600;
+        public static final int S6_CRITICAL_RAM_MB = 400;
+        public static final int S6_GAMING_TARGET_RAM_MB = 1200;
+
+        // Exynos 7420 thermal thresholds (Celsius)
+        public static final int THERMAL_WARNING_CELSIUS = 42;
+        public static final int THERMAL_CRITICAL_CELSIUS = 48;
+
+        // Profile modes (matches ProfileEngine.kt)
+        public static final int PROFILE_NORMAL  = 0;
+        public static final int PROFILE_GAMING  = 1;
+        public static final int PROFILE_VIDEO   = 2;
+        public static final int PROFILE_BROWSER = 3;
+        public static final int PROFILE_TIKTOK  = 4;
+
+        // S6 kill intervals per profile (milliseconds)
+        public static final int KILL_INTERVAL_GAMING  = 10000;
+        public static final int KILL_INTERVAL_TIKTOK  = 15000;
+        public static final int KILL_INTERVAL_VIDEO   = 20000;
+        public static final int KILL_INTERVAL_BROWSER = 30000;
+        public static final int KILL_INTERVAL_NORMAL  = 60000;
 }
+

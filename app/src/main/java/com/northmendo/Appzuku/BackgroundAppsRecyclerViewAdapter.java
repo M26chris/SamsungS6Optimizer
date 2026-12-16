@@ -107,15 +107,15 @@ public class BackgroundAppsRecyclerViewAdapter extends ListAdapter<AppModel, Bac
             if (app.isProtected()) {
                 binding.getRoot().setAlpha(0.4f);
                 binding.imageview2.setVisibility(View.GONE);
-                binding.linearOverflow.setVisibility(View.GONE);
+                binding.btnOverflow.setVisibility(View.GONE);
             } else if (app.isWhitelisted()) {
                 binding.getRoot().setAlpha(0.85f);
                 binding.imageview2.setVisibility(View.GONE);
-                binding.linearOverflow.setVisibility(View.VISIBLE);  // Still show menu for whitelisted
+                binding.btnOverflow.setVisibility(View.VISIBLE);  // Still show menu for whitelisted
             } else {
                 binding.getRoot().setAlpha(1.0f);
                 binding.imageview2.setVisibility(app.isSelected() ? View.GONE : View.VISIBLE);
-                binding.linearOverflow.setVisibility(app.isSelected() ? View.GONE : View.VISIBLE);
+                binding.btnOverflow.setVisibility(app.isSelected() ? View.GONE : View.VISIBLE);
             }
         }
     }

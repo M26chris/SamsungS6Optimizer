@@ -148,6 +148,10 @@ public class SettingsActivity extends BaseActivity {
         boolean showSystemApps = sharedPreferences.getBoolean(KEY_SHOW_SYSTEM_APPS, false);
         binding.switchShowSystem.setChecked(showSystemApps);
 
+        // Load aggressive mode
+        boolean aggressiveModeEnabled = sharedPreferences.getBoolean(KEY_AGGRESSIVE_MODE_ENABLED, false);
+        binding.switchAggressiveMode.setChecked(aggressiveModeEnabled);
+
         // Load show persistent apps
         boolean showPersistentApps = sharedPreferences.getBoolean(KEY_SHOW_PERSISTENT_APPS, false);
         binding.switchShowPersistent.setChecked(showPersistentApps);
@@ -212,7 +216,7 @@ public class SettingsActivity extends BaseActivity {
             if (isChecked && !sharedPreferences.getBoolean("system_apps_warning_shown", false)) {
                 // Show warning on first enable
                 new AlertDialog.Builder(this)
-                        .setTitle("âš ï¸ Warning: System Apps")
+                        .setTitle("⚠️ Warning: System Apps")
                         .setMessage(
                                 "System apps are critical for device stability. Blocking or killing system apps (like 'Security' on Xiaomi devices) may cause crashes, boot loops, or device malfunction.\n\nOnly modify system apps if you know what you're doing.")
                         .setPositiveButton("I Understand", (dialog, which) -> {
@@ -237,6 +241,14 @@ public class SettingsActivity extends BaseActivity {
 
         // Whitelist
         binding.layoutWhitelist.setOnClickListener(v -> showWhitelistDialog());
+        
+        // Heavy Apps
+        binding.layoutHeavyApps.setOnClickListener(v -> showHeavyAppsDialog());
+        
+        // Aggressive Mode Toggle
+        binding.switchAggressiveMode.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            sharedPreferences.edit().putBoolean(KEY_AGGRESSIVE_MODE_ENABLED, isChecked).apply();
+        });
 
         // Hidden apps
         binding.layoutHiddenApps.setOnClickListener(v -> showHiddenAppsDialog());
@@ -970,6 +982,75 @@ public class SettingsActivity extends BaseActivity {
                 appManager.saveWhitelistedApps(packagesToWhitelist);
             });
             whitelistDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ContextCompat.getColor(this, R.color.dialog_button_text));
+        });
+    }
+
+    private void showHeavyAppsDialog() {
+        LayoutInflater inflater = this.getLayoutInflater();
+        View dialogView = inflater.inflate(R.layout.dialog_filter, null);
+        ListView listView = dialogView.findViewById(R.id.filter_list_view);
+        ProgressBar progressBar = dialogView.findViewById(R.id.filter_loading_progress);
+        EditText searchBox = dialogView.findViewById(R.id.filter_search);
+        LinearLayout filterOptions = dialogView.findViewById(R.id.filter_options_container);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Heavy Apps / Games")
+                .setView(dialogView);
+
+        AlertDialog dialog = builder.create();
+        dialog.getWindow().setBackgroundDrawable(
+                new ColorDrawable(ContextCompat.getColor(this, R.color.background_primary)));
+
+        dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Cancel", (d, which) -> d.dismiss());
+        dialog.setButton(AlertDialog.BUTTON_POSITIVE, "Save", (d, which) -> {
+        });
+
+        progressBar.setVisibility(View.VISIBLE);
+        listView.setVisibility(View.GONE);
+        searchBox.setVisibility(View.GONE);
+        dialog.show();
+
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(ContextCompat.getColor(this, R.color.dialog_button_text));
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ContextCompat.getColor(this, R.color.dialog_button_text));
+
+        appManager.loadAllApps(allApps -> {
+            Set<String> heavyApps = appManager.getHeavyApps();
+            FilterAppsAdapter filterAdapter = new FilterAppsAdapter(this, allApps, heavyApps);
+            listView.setAdapter(filterAdapter);
+            listView.setOnItemClickListener(null);
+
+            progressBar.setVisibility(View.GONE);
+            listView.setVisibility(View.VISIBLE);
+            searchBox.setVisibility(View.VISIBLE);
+            filterOptions.setVisibility(View.VISIBLE);
+            
+            setupFilterListeners(dialogView, filterAdapter);
+            
+            appManager.updateRunningState(allApps, () -> {
+                if (!dialog.isShowing()) return;
+                filterAdapter.notifyDataSetChanged();
+            });
+
+            searchBox.addTextChangedListener(new TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                }
+
+                @Override
+                public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    filterAdapter.getFilter().filter(s);
+                }
+
+                @Override
+                public void afterTextChanged(Editable s) {
+                }
+            });
+
+            dialog.setButton(AlertDialog.BUTTON_POSITIVE, "Save", (d, which) -> {
+                Set<String> selected = filterAdapter.getSelectedPackages();
+                appManager.saveHeavyApps(selected);
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ContextCompat.getColor(this, R.color.dialog_button_text));
         });
     }
 

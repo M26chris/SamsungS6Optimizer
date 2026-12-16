@@ -15,6 +15,10 @@ public final class PreferenceKeys {
     public static final String KEY_WHITELISTED_APPS = "whitelisted_apps";
     public static final String KEY_BLACKLISTED_APPS = "blacklisted_apps";
     public static final String KEY_AUTOSTART_DISABLED_APPS = "autostart_disabled_apps";
+    public static final String KEY_HEAVY_APPS = "heavy_apps";
+
+    // Aggressive Mode
+    public static final String KEY_AGGRESSIVE_MODE_ENABLED = "aggressiveModeEnabled";
 
     // Kill Mode
     public static final String KEY_KILL_MODE = "kill_mode"; // 0 = Whitelist (default), 1 = Blacklist
