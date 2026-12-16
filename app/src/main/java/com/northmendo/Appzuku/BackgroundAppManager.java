@@ -18,6 +18,9 @@ import java.io.IOException;
 
 import java.io.BufferedReader;
 import java.io.StringReader;
+import com.northmendo.Appzuku.AppWatcher;
+import com.northmendo.Appzuku.AudioDetector;
+import com.northmendo.Appzuku.S6KillList;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +47,9 @@ public class BackgroundAppManager {
             "(?:topResumedActivity|mResumedActivity|mFocusedActivity|ResumedActivity)[^\\r\\n]*?"
                     + "\\b([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)/");
     private static final String FORCE_STOP_COMMAND_PREFIX = "am force-stop ";
+    // BRE-compatible filter (no grep -E) so toolbox grep on Samsung Android 7 works.
+    // Matches a letter-dot-letter sequence, i.e. real package-like names.
+    private static final String PS_PACKAGE_COMMAND = "ps | grep '[a-z]\\.[a-z]'";
     private final Context context;
     private final Handler handler;
     private final ExecutorService executor;
@@ -59,6 +65,118 @@ public class BackgroundAppManager {
         this.executor = executor;
         this.shellManager = shellManager;
         this.sharedpreferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE);
+    }
+
+    // Samsung Android 7 ps: USER PID PPID VSZ RSS WCHAN PC S NAME
+    // Column count varies (header, short kernel lines, extra fields).
+    // Name is the last package-like token, not a fixed index.
+    private String parsePackageName(String[] parts) {
+        if (parts == null || parts.length == 0) return "";
+        for (int i = parts.length - 1; i >= 0; i--) {
+            String candidate = parts[i].trim();
+            if (candidate.isEmpty()) continue;
+            int colon = candidate.indexOf(':');
+            if (colon > 0) {
+                candidate = candidate.substring(0, colon);
+            }
+            if (PACKAGE_NAME_PATTERN.matcher(candidate).matches()) {
+                return candidate;
+            }
+        }
+        return "";
+    }
+
+    // RSS is the 4th numeric field (PID, PPID, VSZ, RSS) on Samsung ps.
+    // Fall back to scanning if the 5th column is not numeric.
+    private long parseRamKb(String[] parts) {
+        if (parts == null || parts.length == 0) return 0;
+        if (parts.length > 4) {
+            try {
+                return Long.parseLong(parts[4].trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        int numericCount = 0;
+        for (String part : parts) {
+            try {
+                long value = Long.parseLong(part.trim());
+                numericCount++;
+                if (numericCount == 4) return value;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Single protection set used by every kill path.
+     * extraProtected is merged in (AppWatcher current/prev, caller extras).
+     */
+    private Set<String> buildFullProtectionSet(Set<String> extraProtected) {
+        Set<String> protectedSet = new HashSet<>();
+        if (extraProtected != null) {
+            protectedSet.addAll(extraProtected);
+        }
+        protectedSet.addAll(AppWatcher.Companion.getProtectedByUsage());
+        String directForeground = getForegroundApp();
+        if (!directForeground.isEmpty()) {
+            protectedSet.add(directForeground);
+        }
+        protectedSet.addAll(S6KillList.INSTANCE.getNEVER_KILL());
+        protectedSet.add(context.getPackageName());
+        protectedSet.addAll(getWhitelistedApps());
+        if (AudioDetector.INSTANCE.isAudioPlaying(context)) {
+            protectedSet.addAll(S6KillList.INSTANCE.getMUSIC_APPS());
+            Log.d(TAG, "Audio active — protecting music apps");
+        }
+        Log.d(TAG, "Protection set (" + protectedSet.size() + "): " + protectedSet);
+        return protectedSet;
+    }
+
+    private Set<String> collectRunningPackages(String psOutput) {
+        Set<String> runningPackages = new HashSet<>();
+        if (psOutput == null) return runningPackages;
+        PackageManager pm = context.getPackageManager();
+        try (BufferedReader reader = new BufferedReader(new StringReader(psOutput))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String[] parts = line.trim().split("\\s+");
+                String packageName = parsePackageName(parts);
+                if (packageName.isEmpty()) continue;
+                try {
+                    pm.getApplicationInfo(packageName, 0);
+                    runningPackages.add(packageName);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        Log.d(TAG, "ps parse found " + runningPackages.size() + " packages");
+        return runningPackages;
+    }
+
+    /**
+     * Gets the current foreground app directly from ActivityManager.
+     * Works even for games that don't fire accessibility events.
+     */
+    private String getForegroundApp() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<android.app.ActivityManager.RunningAppProcessInfo> processes =
+                am.getRunningAppProcesses();
+            if (processes != null) {
+                for (android.app.ActivityManager.RunningAppProcessInfo p : processes) {
+                    if (p.importance ==
+                        android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                        return p.processName;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.w("BackgroundAppManager", "Could not get foreground app: " + e.getMessage());
+        }
+        return "";
     }
 
     public boolean supportsBackgroundRestriction() {
@@ -78,15 +196,10 @@ public class BackgroundAppManager {
             List<AppModel> result = new ArrayList<>();
             for (ApplicationInfo appInfo : packages) {
                 String packageName = appInfo.packageName;
-                if (packageName.equals(context.getPackageName())) {
-                    continue;
-                }
-
+                if (packageName.equals(context.getPackageName())) continue;
                 AppModel model = new AppModel(
                         pm.getApplicationLabel(appInfo).toString(),
-                        packageName,
-                        "-",
-                        0,
+                        packageName, "-", 0,
                         pm.getApplicationIcon(appInfo),
                         (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0,
                         (appInfo.flags & ApplicationInfo.FLAG_PERSISTENT) != 0,
@@ -94,7 +207,6 @@ public class BackgroundAppManager {
                 applyBackgroundRestrictionState(model, desiredPackages, state);
                 result.add(model);
             }
-
             Collections.sort(result, (a, b) -> a.getAppName().compareToIgnoreCase(b.getAppName()));
             handler.post(() -> callback.accept(result));
         });
@@ -102,24 +214,22 @@ public class BackgroundAppManager {
 
     public void performAutoKill(Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
-            if (onComplete != null)
-                onComplete.run();
+            if (onComplete != null) onComplete.run();
             return;
         }
-
         executor.execute(() -> {
             Set<String> hiddenApps = getHiddenApps();
-            Set<String> whitelistedApps = getWhitelistedApps();
             Set<String> blacklistedApps = getBlacklistedApps();
-            int killMode = getKillMode(); // 0 = Whitelist, 1 = Blacklist
+            int killMode = getKillMode();
+            Set<String> protectionSet = buildFullProtectionSet(null);
 
             String dumpOutput = shellManager.runShellCommandAndGetFullOutput("dumpsys activity activities");
             if (dumpOutput == null) {
-                if (onComplete != null)
-                    handler.post(onComplete);
+                if (onComplete != null) handler.post(onComplete);
                 return;
             }
 
+            // PR safety rules: skip if the foreground app can't be identified, or music is playing
             Set<String> privilegedApps = getForegroundProtectedApps(dumpOutput);
             if (privilegedApps == null) {
                 Log.w(TAG, "Skipping automated cleanup because the foreground app could not be identified");
@@ -134,51 +244,34 @@ public class BackgroundAppManager {
             }
 
             privilegedApps.addAll(getAudioProtectedApps());
+            privilegedApps.addAll(protectionSet);   // S6 protection set (AppWatcher, never-kill list, whitelist)
 
-            String psOutput = shellManager.runShellCommandAndGetFullOutput(
-                    "ps -A -o rss,name | grep '\\.' | grep -v '[-:@]' | awk '{print $2}'");
+            // S6: Android 7 toolbox ps (no -A / -o support)
+            String psOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
             if (psOutput == null) {
-                if (onComplete != null)
-                    handler.post(onComplete);
+                if (onComplete != null) handler.post(onComplete);
                 return;
             }
 
-            Set<String> runningPackages = new HashSet<>();
             PackageManager pm = context.getPackageManager();
-            try (BufferedReader reader = new BufferedReader(new StringReader(psOutput))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    String packageName = line.trim();
-                    if (!packageName.isEmpty() && packageName.contains(".")) {
-                        try {
-                            pm.getApplicationInfo(packageName, 0);
-                            runningPackages.add(packageName);
-                        } catch (PackageManager.NameNotFoundException ignored) {
-                        }
-                    }
-                }
-            } catch (IOException ignored) {
-            }
+            Set<String> runningPackages = collectRunningPackages(psOutput);
 
             List<String> toKill = runningPackages.stream()
                     .filter(pkg -> {
                         try {
                             ApplicationInfo appInfo = pm.getApplicationInfo(pkg, 0);
                             // Privileged apps are never included in automated kills.
-                            if (hiddenApps.contains(pkg) || ProtectedApps.isProtected(context, pkg)
-                                    || privilegedApps.contains(pkg) || isGameApp(appInfo)
-                                    || isGameCompanionApp(appInfo) || dumpOutput.contains(pkg)) {
+                            if (hiddenApps.contains(pkg)
+                                    || privilegedApps.contains(pkg)
+                                    || ProtectedApps.isProtected(context, pkg)
+                                    || isGameApp(appInfo)
+                                    || isGameCompanionApp(appInfo)
+                                    || dumpOutput.contains(pkg)) {
                                 return false;
                             }
 
-                            if (killMode == 1) { // Blacklist Mode
-                                return blacklistedApps.contains(pkg);
-                            } else { // Whitelist Mode (Default)
-                                if (whitelistedApps.contains(pkg))
-                                    return false;
-                                // In whitelist mode, check persistent flag
-                                return (appInfo.flags & ApplicationInfo.FLAG_PERSISTENT) == 0;
-                            }
+                            if (killMode == 1) return blacklistedApps.contains(pkg);
+                            return (appInfo.flags & ApplicationInfo.FLAG_PERSISTENT) == 0;
                         } catch (PackageManager.NameNotFoundException e) {
                             return false;
                         }
@@ -186,36 +279,162 @@ public class BackgroundAppManager {
                     .collect(Collectors.toList());
 
             if (!toKill.isEmpty()) {
+                Log.d(TAG, "Killing " + toKill.size() + " apps: " + toKill);
                 Map<String, Long> recoveredKbByPackage = new HashMap<>();
                 for (AppModel app : currentAppsList) {
                     recoveredKbByPackage.put(app.getPackageName(), app.getAppRamBytes());
                 }
                 recordSuccessfulKills(toKill, recoveredKbByPackage);
-
                 String killCommand = toKill.stream()
                         .map(pkg -> "am force-stop " + pkg)
                         .collect(Collectors.joining("; "));
-
-                shellManager.runShellCommandAndGetFullOutput(killCommand);
-
+                shellManager.runShellCommandAndGetFullOutput(killCommand + "; am kill-all");
                 sendKillNotification(toKill.size());
-
-                // Update widget to reflect new RAM state
                 updateWidget();
-
-                // Short delay to allow system to react, then check for relaunches
-                try {
-                    Thread.sleep(RELAUNCH_CHECK_DELAY_MS);
-                } catch (InterruptedException ignored) {
-                }
-                com.northmendo.Appzuku.db.AppDatabase db = com.northmendo.Appzuku.db.AppDatabase.getInstance(context);
-                checkRelaunches(toKill, db);
+                try { Thread.sleep(RELAUNCH_CHECK_DELAY_MS); } catch (InterruptedException ignored) {}
+                checkRelaunches(toKill, com.northmendo.Appzuku.db.AppDatabase.getInstance(context));
             }
-
-            if (onComplete != null)
-                handler.post(onComplete);
+            if (onComplete != null) handler.post(onComplete);
         });
     }
+
+    /**
+     * Smart kill with dynamic protection set from AppWatcher.
+     * Uses shell ps output (works on Android 7 Samsung via Shizuku)
+     * instead of ActivityManager which is restricted on this device.
+     */
+    public void performAutoKillWithProtection(Set<String> fullyProtected, Runnable onComplete) {
+        if (!shellManager.hasAnyShellPermission()) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
+
+        if (executor.isShutdown() || executor.isTerminated()) {
+            if (onComplete != null) handler.post(onComplete);
+            return;
+        }
+
+        executor.execute(() -> {
+            Set<String> protectionSet = buildFullProtectionSet(fullyProtected);
+
+            // Get all running processes via Shizuku shell — works on Android 7
+            String psOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
+            if (psOutput == null) {
+                if (onComplete != null) handler.post(onComplete);
+                return;
+            }
+
+            // Get foreground activity dump to avoid killing visible apps
+            String dumpOutput = shellManager.runShellCommandAndGetFullOutput("dumpsys activity activities");
+            if (dumpOutput == null) dumpOutput = "";
+
+            PackageManager pm = context.getPackageManager();
+            Set<String> runningPackages = collectRunningPackages(psOutput);
+
+            // Filter — remove anything that must be protected
+            final String finalDumpOutput = dumpOutput;
+            List<String> toKill = runningPackages.stream()
+                    .filter(pkg -> {
+                        if (protectionSet.contains(pkg)) return false;
+                        if (finalDumpOutput.contains(pkg)) return false;
+                        if (ProtectedApps.isProtected(context, pkg)) return false;
+                        try {
+                            ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
+                            if ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0) return false;
+                            if ((info.flags & ApplicationInfo.FLAG_PERSISTENT) != 0) return false;
+                        } catch (PackageManager.NameNotFoundException ignored) {
+                            return false;
+                        }
+                        return true;
+                    })
+                    .collect(Collectors.toList());
+
+            if (toKill.isEmpty()) {
+                Log.d(TAG, "No apps to kill after protection filter");
+                if (onComplete != null) handler.post(onComplete);
+                return;
+            }
+
+            Log.d(TAG, "Killing " + toKill.size() + " apps: " + toKill);
+            handler.post(() -> killPackages(toKill, onComplete));
+        });
+    }
+
+    /**
+     * Aggressive kill designed for maximizing RAM before launching a game or heavy app.
+     * Ignores user whitelist and persistent flags. Kills EVERYTHING except the bare essentials.
+     */
+    public void performAggressiveKill(Set<String> fullyProtected, Runnable onComplete) {
+        if (!shellManager.hasAnyShellPermission()) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
+
+        if (executor.isShutdown() || executor.isTerminated()) {
+            if (onComplete != null) handler.post(onComplete);
+            return;
+        }
+
+        executor.execute(() -> {
+            // Build the absolute bare-minimum protection set
+            Set<String> protectionSet = new HashSet<>();
+            if (fullyProtected != null) protectionSet.addAll(fullyProtected);
+            protectionSet.addAll(AppWatcher.Companion.getProtectedByUsage());
+            protectionSet.addAll(S6KillList.INSTANCE.getNEVER_KILL());
+            protectionSet.add(context.getPackageName());
+
+            // Protect music ONLY if it's currently playing audio
+            if (AudioDetector.INSTANCE.isAudioPlaying(context)) {
+                protectionSet.addAll(S6KillList.INSTANCE.getMUSIC_APPS());
+                Log.d(TAG, "Aggressive Mode: Audio active — protecting music apps");
+            }
+            
+            Log.d(TAG, "Aggressive Kill Protection Set: " + protectionSet);
+
+            String psOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
+            if (psOutput == null) {
+                if (onComplete != null) handler.post(onComplete);
+                return;
+            }
+
+            String dumpOutput = shellManager.runShellCommandAndGetFullOutput("dumpsys activity activities");
+            if (dumpOutput == null) dumpOutput = "";
+
+            PackageManager pm = context.getPackageManager();
+            Set<String> runningPackages = collectRunningPackages(psOutput);
+
+            final String finalDumpOutput = dumpOutput;
+            List<String> toKill = runningPackages.stream()
+                    .filter(pkg -> {
+                        if (protectionSet.contains(pkg)) return false;
+                        if (finalDumpOutput.contains(pkg)) return false;
+                        
+                        // NOTE: WE SKIP whitelist and persistent checks intentionally here
+                        // to kill as much as possible.
+
+                        // We only spare explicit OS/System apps.
+                        try {
+                            ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
+                            if ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0) return false;
+                        } catch (PackageManager.NameNotFoundException ignored) {
+                            return false;
+                        }
+                        
+                        return true;
+                    })
+                    .collect(Collectors.toList());
+
+            if (toKill.isEmpty()) {
+                Log.d(TAG, "No apps to kill in aggressive mode");
+                if (onComplete != null) handler.post(onComplete);
+                return;
+            }
+
+            Log.d(TAG, "Aggressively killing " + toKill.size() + " apps: " + toKill);
+            handler.post(() -> killPackages(toKill, onComplete));
+        });
+    }
+
 
     private boolean isMusicPlaying(Set<String> foregroundApps) {
         AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
@@ -323,50 +542,42 @@ public class BackgroundAppManager {
     }
 
     private void checkRelaunches(List<String> recentlyKilled, com.northmendo.Appzuku.db.AppDatabase db) {
-        String psOutput = shellManager.runShellCommandAndGetFullOutput("ps -A -o name | grep '\\.'");
-        if (psOutput == null)
-            return;
-
+        String psOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
+        if (psOutput == null) return;
         long now = System.currentTimeMillis();
         try (BufferedReader reader = new BufferedReader(new StringReader(psOutput))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String pkg = line.trim();
-                if (recentlyKilled.contains(pkg)) {
+                String[] parts = line.trim().split("\\s+");
+                String pkg = parsePackageName(parts);
+                if (!pkg.isEmpty() && recentlyKilled.contains(pkg)) {
                     db.appStatsDao().incrementRelaunch(pkg, now);
                 }
             }
-        } catch (IOException ignored) {
-        }
+        } catch (IOException ignored) {}
     }
 
     private void sendKillNotification(int count) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(CHANNEL_ID_ACTIONS, "Appzuku Actions",
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID_ACTIONS, "PhantomKill Actions",
                     NotificationManager.IMPORTANCE_LOW);
             context.getSystemService(NotificationManager.class).createNotificationChannel(channel);
         }
-
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID_ACTIONS)
                 .setSmallIcon(R.drawable.ic_shappky)
-                .setContentTitle("Auto-Kill Executed")
+                .setContentTitle("PhantomKill — Auto-Kill Executed")
                 .setContentText("Stopped " + count + " background apps")
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setAutoCancel(true);
-
         context.getSystemService(NotificationManager.class).notify(2, builder.build());
     }
 
     private String formatMemorySize(long kb) {
-        if (kb < 1024)
-            return kb + " KB";
-        else if (kb < 1024 * 1024)
-            return String.format(java.util.Locale.US, "%.2f MB", kb / 1024f);
-        else
-            return String.format(java.util.Locale.US, "%.2f GB", kb / (1024f * 1024f));
+        if (kb < 1024) return kb + " KB";
+        else if (kb < 1024 * 1024) return String.format(java.util.Locale.US, "%.2f MB", kb / 1024f);
+        else return String.format(java.util.Locale.US, "%.2f GB", kb / (1024f * 1024f));
     }
 
-    // Load background apps using 'ps' command via Shizuku
     public void loadBackgroundApps(Consumer<List<AppModel>> callback) {
         executor.execute(() -> {
             List<AppModel> result = new ArrayList<>();
@@ -377,42 +588,34 @@ public class BackgroundAppManager {
             Set<String> desiredBackgroundRestrictedApps = getBackgroundRestrictedApps();
             BackgroundRestrictionState backgroundRestrictionState = getBackgroundRestrictionState();
 
-            // Execute shell command to get running processes
             if (shellManager.hasAnyShellPermission()) {
-                String command = "ps -A -o rss,name | grep '\\.' | grep -v '[-:@]'";
                 try {
-                    String fullOutput = shellManager.runShellCommandAndGetFullOutput(command);
+                    String fullOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
                     if (fullOutput != null) {
                         try (BufferedReader reader = new BufferedReader(new StringReader(fullOutput))) {
                             String line;
                             while ((line = reader.readLine()) != null) {
                                 String[] parts = line.trim().split("\\s+");
-                                if (parts.length >= 2) {
-                                    String packageName = parts[1].trim();
-                                    String appRam = parts[0].trim();
-                                    if (!packageName.isEmpty() && packageName.contains(".")
-                                            && !packageName.startsWith("ERROR:")) {
-                                        try {
-                                            packageManager.getApplicationInfo(packageName, 0);
-                                            runningPackagesFromPs.add(packageName + ":" + appRam); // Store with RAM
-                                        } catch (PackageManager.NameNotFoundException ignored) {
-                                        }
-                                    }
+                                String packageName = parsePackageName(parts);
+                                long ramKb = parseRamKb(parts);
+                                if (!packageName.isEmpty() && packageName.contains(".")
+                                        && !packageName.startsWith("ERROR:")) {
+                                    try {
+                                        packageManager.getApplicationInfo(packageName, 0);
+                                        runningPackagesFromPs.add(packageName + ":" + ramKb);
+                                    } catch (PackageManager.NameNotFoundException ignored) {}
                                 }
                             }
                         }
+                        Log.d(TAG, "ps parse found " + runningPackagesFromPs.size() + " packages");
                     } else {
-                        handler.post(() -> Toast
-                                .makeText(context, "Failed to get running apps output", Toast.LENGTH_SHORT).show());
+                        handler.post(() -> Toast.makeText(context, "Failed to get running apps output", Toast.LENGTH_SHORT).show());
                     }
                 } catch (Exception e) {
-                    handler.post(() -> Toast
-                            .makeText(context, "Error getting running apps: " + e.getMessage(), Toast.LENGTH_SHORT)
-                            .show());
+                    handler.post(() -> Toast.makeText(context, "Error getting running apps: " + e.getMessage(), Toast.LENGTH_SHORT).show());
                 }
             }
 
-            // Process running packages
             for (String packageEntry : runningPackagesFromPs) {
                 String[] parts = packageEntry.split(":");
                 String packageName = parts[0];
@@ -422,86 +625,51 @@ public class BackgroundAppManager {
                 } catch (NumberFormatException e) {
                     Log.w(TAG, "Failed to parse RAM value for " + packageName, e);
                 }
-
                 try {
-                    if (hiddenApps.contains(packageName)) {
-                        continue;
-                    }
-
-                    // Use centralized protected apps check
+                    if (hiddenApps.contains(packageName)) continue;
                     boolean isProtected = ProtectedApps.isProtected(context, packageName);
-
                     ApplicationInfo appInfo = packageManager.getApplicationInfo(packageName, 0);
-
                     boolean isPersistentApp = (appInfo.flags & ApplicationInfo.FLAG_PERSISTENT) != 0;
                     boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-
-                    if (!showSystemApps && isSystemApp || !showPersistentApps && isPersistentApp) {
-                        continue;
-                    }
-
+                    if (!showSystemApps && isSystemApp || !showPersistentApps && isPersistentApp) continue;
                     AppModel appModel = new AppModel(
                             packageManager.getApplicationLabel(appInfo).toString(),
-                            packageName,
-                            formatMemorySize(ramUsage),
-                            ramUsage,
+                            packageName, formatMemorySize(ramUsage), ramUsage,
                             packageManager.getApplicationIcon(appInfo),
-                            isSystemApp,
-                            isPersistentApp,
-                            isProtected);
-                    // Set whitelist status
+                            isSystemApp, isPersistentApp, isProtected);
                     appModel.setWhitelisted(whitelistedApps.contains(packageName));
                     applyBackgroundRestrictionState(appModel, desiredBackgroundRestrictedApps, backgroundRestrictionState);
                     result.add(appModel);
-                } catch (PackageManager.NameNotFoundException ignored) {
-                }
+                } catch (PackageManager.NameNotFoundException ignored) {}
             }
             sortAppList(result, SORT_MODE_DEFAULT);
-
-            // Update UI with results
             handler.post(() -> {
                 currentAppsList.clear();
                 currentAppsList.addAll(result);
-                if (callback != null) {
-                    callback.accept(new ArrayList<>(result));
-                }
+                if (callback != null) callback.accept(new ArrayList<>(result));
             });
         });
     }
 
-    /**
-     * Updates the running state and RAM usage of the provided app list.
-     * This runs asynchronously and updates the models in-place.
-     */
     public void updateRunningState(List<AppModel> apps, Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
             if (onComplete != null) handler.post(onComplete);
             return;
         }
-
         executor.execute(() -> {
-            String psOutput = shellManager.runShellCommandAndGetFullOutput(
-                    "ps -A -o rss,name | grep '\\.' | grep -v '[-:@]'");
-            
-            java.util.Map<String, Long> runningMap = new java.util.HashMap<>();
+            String psOutput = shellManager.runShellCommandAndGetFullOutput(PS_PACKAGE_COMMAND);
+            Map<String, Long> runningMap = new HashMap<>();
             if (psOutput != null) {
                 try (BufferedReader reader = new BufferedReader(new StringReader(psOutput))) {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         String[] parts = line.trim().split("\\s+");
-                        if (parts.length >= 2) {
-                            String packageName = parts[1].trim();
-                            try {
-                                long ramUsage = Long.parseLong(parts[0].trim());
-                                runningMap.put(packageName, ramUsage);
-                            } catch (NumberFormatException e) {
-                                Log.w(TAG, "Failed to parse RAM value for " + packageName, e);
-                            }
-                        }
+                        String packageName = parsePackageName(parts);
+                        long ramKb = parseRamKb(parts);
+                        if (!packageName.isEmpty()) runningMap.put(packageName, ramKb);
                     }
                 } catch (Exception ignored) {}
             }
-            
             for (AppModel app : apps) {
                 if (runningMap.containsKey(app.getPackageName())) {
                     long ram = runningMap.get(app.getPackageName());
@@ -512,200 +680,135 @@ public class BackgroundAppManager {
                     app.setAppRam("-");
                 }
             }
-            
             if (onComplete != null) handler.post(onComplete);
         });
     }
 
-    /**
-     * Sort app list based on the specified sort mode
-     */
     public void sortAppList(List<AppModel> apps, int sortMode) {
-        if (apps == null || apps.isEmpty()) {
-            return;
-        }
-
+        if (apps == null || apps.isEmpty()) return;
         switch (sortMode) {
             case SORT_MODE_RAM_DESC:
-                // Most RAM to least RAM
-                Collections.sort(apps, (a1, a2) -> Long.compare(a2.getAppRamBytes(), a1.getAppRamBytes()));
-                break;
+                Collections.sort(apps, (a1, a2) -> Long.compare(a2.getAppRamBytes(), a1.getAppRamBytes())); break;
             case SORT_MODE_RAM_ASC:
-                // Least RAM to most RAM
-                Collections.sort(apps, (a1, a2) -> Long.compare(a1.getAppRamBytes(), a2.getAppRamBytes()));
-                break;
+                Collections.sort(apps, (a1, a2) -> Long.compare(a1.getAppRamBytes(), a2.getAppRamBytes())); break;
             case SORT_MODE_NAME_ASC:
-                // Name A to Z
-                Collections.sort(apps, (a1, a2) -> a1.getAppName().compareToIgnoreCase(a2.getAppName()));
-                break;
+                Collections.sort(apps, (a1, a2) -> a1.getAppName().compareToIgnoreCase(a2.getAppName())); break;
             case SORT_MODE_NAME_DESC:
-                // Name Z to A
-                Collections.sort(apps, (a1, a2) -> a2.getAppName().compareToIgnoreCase(a1.getAppName()));
-                break;
+                Collections.sort(apps, (a1, a2) -> a2.getAppName().compareToIgnoreCase(a1.getAppName())); break;
             case SORT_MODE_DEFAULT:
             default:
-                // Default: System → Persistent → Name
-                Collections.sort(apps,
-                        Comparator.comparing(AppModel::isSystemApp)
-                                .thenComparing(AppModel::isPersistentApp)
-                                .thenComparing(a -> a.getAppName().toLowerCase()));
+                Collections.sort(apps, Comparator.comparing(AppModel::isSystemApp)
+                        .thenComparing(AppModel::isPersistentApp)
+                        .thenComparing(a -> a.getAppName().toLowerCase()));
                 break;
         }
     }
 
-    // Load all installed applications
     public void loadAllApps(Consumer<List<AppModel>> callback) {
         executor.execute(() -> {
             PackageManager pm = context.getPackageManager();
             List<ApplicationInfo> packages = pm.getInstalledApplications(PackageManager.GET_META_DATA);
             List<AppModel> allApps = new ArrayList<>();
             for (ApplicationInfo appInfo : packages) {
-                if (appInfo.packageName.equals(context.getPackageName())) {
-                    continue;
-                }
+                if (appInfo.packageName.equals(context.getPackageName())) continue;
                 boolean isSystem = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
                 boolean isPersistent = (appInfo.flags & ApplicationInfo.FLAG_PERSISTENT) != 0;
-                allApps.add(new AppModel(
-                        pm.getApplicationLabel(appInfo).toString(),
-                        appInfo.packageName,
-                        "-", // RAM placeholder
-                        0, // Raw RAM bytes
-                        pm.getApplicationIcon(appInfo),
-                        isSystem,
-                        isPersistent,
-                        false));
+                allApps.add(new AppModel(pm.getApplicationLabel(appInfo).toString(),
+                        appInfo.packageName, "-", 0, pm.getApplicationIcon(appInfo),
+                        isSystem, isPersistent, false));
             }
-            // Sort alphabetically
             Collections.sort(allApps, (a1, a2) -> a1.getAppName().compareToIgnoreCase(a2.getAppName()));
             handler.post(() -> callback.accept(allApps));
         });
     }
 
-    // Get the set of hidden app package names
     public Set<String> getHiddenApps() {
         return new HashSet<>(sharedpreferences.getStringSet(KEY_HIDDEN_APPS, new HashSet<>()));
     }
-
-    // Save the set of hidden app package names
     public void saveHiddenApps(Set<String> hiddenApps) {
         sharedpreferences.edit().putStringSet(KEY_HIDDEN_APPS, new HashSet<>(hiddenApps)).apply();
     }
-
-    // Get the set of whitelisted (never kill) app package names
     public Set<String> getWhitelistedApps() {
         return new HashSet<>(sharedpreferences.getStringSet(KEY_WHITELISTED_APPS, new HashSet<>()));
     }
-
-    // Save the set of whitelisted app package names
     public void saveWhitelistedApps(Set<String> whitelistedApps) {
         sharedpreferences.edit().putStringSet(KEY_WHITELISTED_APPS, new HashSet<>(whitelistedApps)).apply();
     }
-
+    public Set<String> getHeavyApps() {
+        return new HashSet<>(sharedpreferences.getStringSet(KEY_HEAVY_APPS, new HashSet<>()));
+    }
+    public void saveHeavyApps(Set<String> heavyApps) {
+        sharedpreferences.edit().putStringSet(KEY_HEAVY_APPS, new HashSet<>(heavyApps)).apply();
+    }
     public Set<String> getBackgroundRestrictedApps() {
         return new HashSet<>(sharedpreferences.getStringSet(KEY_AUTOSTART_DISABLED_APPS, new HashSet<>()));
     }
-
     public void saveBackgroundRestrictedApps(Set<String> packageNames) {
         sharedpreferences.edit().putStringSet(KEY_AUTOSTART_DISABLED_APPS, new HashSet<>(packageNames)).apply();
     }
-
     public Set<String> getBlacklistedApps() {
         return new HashSet<>(sharedpreferences.getStringSet(KEY_BLACKLISTED_APPS, new HashSet<>()));
     }
-
     public void saveBlacklistedApps(Set<String> apps) {
         sharedpreferences.edit().putStringSet(KEY_BLACKLISTED_APPS, new HashSet<>(apps)).apply();
     }
-
-    public int getKillMode() {
-        return sharedpreferences.getInt(KEY_KILL_MODE, 0);
-    }
-
-    public void setKillMode(int mode) {
-        sharedpreferences.edit().putInt(KEY_KILL_MODE, mode).apply();
-    }
+    public int getKillMode() { return sharedpreferences.getInt(KEY_KILL_MODE, 0); }
+    public void setKillMode(int mode) { sharedpreferences.edit().putInt(KEY_KILL_MODE, mode).apply(); }
 
     public void setBackgroundRestricted(String packageName, boolean restricted, Runnable onComplete) {
         Set<String> targetPackages = getBackgroundRestrictedApps();
-        if (restricted) {
-            targetPackages.add(packageName);
-        } else {
-            targetPackages.remove(packageName);
-        }
+        if (restricted) targetPackages.add(packageName);
+        else targetPackages.remove(packageName);
         applyBackgroundRestriction(targetPackages, onComplete);
     }
 
     public void applyBackgroundRestriction(Set<String> targetPackages, Runnable onComplete) {
         Set<String> desiredPackages = sanitizeBackgroundRestrictionTargets(targetPackages);
         saveBackgroundRestrictedApps(desiredPackages);
-
         if (!supportsBackgroundRestriction()) {
             BackgroundRestrictionLog.log(context, null, "apply", "skipped", "Android 11+ required");
             Toast.makeText(context, "Background restriction requires Android 11+", Toast.LENGTH_SHORT).show();
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
         if (!shellManager.hasAnyShellPermission()) {
             BackgroundRestrictionLog.log(context, null, "apply", "failed", "No Root or Shizuku permission available");
             shellManager.checkShellPermissions();
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
-
         executor.execute(() -> {
             Set<String> currentPackages = getActualBackgroundRestrictedApps();
             Set<String> packagesToAllow = new HashSet<>(currentPackages);
             packagesToAllow.removeAll(desiredPackages);
-
             Set<String> packagesToRestrict = new HashSet<>(desiredPackages);
             packagesToRestrict.removeAll(currentPackages);
-
             boolean success = true;
             for (String packageName : packagesToAllow) {
-                ShellManager.ShellResult allowResult = shellManager
-                        .runShellCommandForResult(buildBackgroundRestrictionCommand(packageName, "allow"));
-                if (!allowResult.succeeded()) {
-                    success = false;
-                }
-                logRestrictionResult(packageName, "allow", allowResult, null);
+                ShellManager.ShellResult r = shellManager.runShellCommandForResult(buildBackgroundRestrictionCommand(packageName, "allow"));
+                if (!r.succeeded()) success = false;
+                logRestrictionResult(packageName, "allow", r, null);
             }
-
             for (String packageName : packagesToRestrict) {
-                ShellManager.ShellResult restrictResult = shellManager
-                        .runShellCommandForResult(buildBackgroundRestrictionCommand(packageName, "ignore"));
+                ShellManager.ShellResult restrictResult = shellManager.runShellCommandForResult(buildBackgroundRestrictionCommand(packageName, "ignore"));
                 if (!restrictResult.succeeded()) {
                     success = false;
                     logRestrictionResult(packageName, "restrict", restrictResult, null);
                     continue;
                 }
                 ShellManager.ShellResult forceStopResult = shellManager.runShellCommandForResult(FORCE_STOP_COMMAND_PREFIX + packageName);
-                if (!forceStopResult.succeeded()) {
-                    success = false;
-                }
+                if (!forceStopResult.succeeded()) success = false;
                 logRestrictionResult(packageName, "restrict", restrictResult, forceStopResult);
             }
-
             BackgroundRestrictionState actualState = getBackgroundRestrictionState();
-            for (String packageName : packagesToAllow) {
-                logRestrictionVerification(packageName, "allow", actualState, false);
-            }
-            for (String packageName : packagesToRestrict) {
-                logRestrictionVerification(packageName, "restrict", actualState, true);
-            }
-
+            for (String packageName : packagesToAllow) logRestrictionVerification(packageName, "allow", actualState, false);
+            for (String packageName : packagesToRestrict) logRestrictionVerification(packageName, "restrict", actualState, true);
             final boolean finalSuccess = success;
             handler.post(() -> {
                 Toast.makeText(context,
-                        finalSuccess ? "Background restriction settings applied"
-                                : "Some background restriction changes failed",
+                        finalSuccess ? "Background restriction settings applied" : "Some background restriction changes failed",
                         Toast.LENGTH_SHORT).show();
-                if (onComplete != null) {
-                    onComplete.run();
-                }
+                if (onComplete != null) onComplete.run();
             });
         });
     }
@@ -713,94 +816,55 @@ public class BackgroundAppManager {
     private String buildBackgroundRestrictionCommand(String packageName, String mode) {
         return "cmd appops set --user current " + packageName + " " + BACKGROUND_RESTRICTION_OP + " " + mode;
     }
-
     public void reapplySavedBackgroundRestrictions(Runnable onComplete) {
         applyBackgroundRestriction(getBackgroundRestrictedApps(), onComplete);
     }
-
     private Set<String> getActualBackgroundRestrictedApps() {
         return getBackgroundRestrictionState().restrictedPackages;
     }
-
     private BackgroundRestrictionState getBackgroundRestrictionState() {
         Set<String> fallbackPackages = getBackgroundRestrictedApps();
         if (!supportsBackgroundRestriction() || !shellManager.hasAnyShellPermission()) {
             return new BackgroundRestrictionState(fallbackPackages, false);
         }
-
         Set<String> restrictedPackages = new HashSet<>();
         boolean querySucceeded = false;
-
         String ignoreOutput = shellManager.runShellCommandAndGetFullOutput(
                 "cmd appops query-op --user current " + BACKGROUND_RESTRICTION_OP + " ignore");
-        if (ignoreOutput != null) {
-            querySucceeded = true;
-            mergeBackgroundRestrictedPackages(restrictedPackages, ignoreOutput);
-        }
-
+        if (ignoreOutput != null) { querySucceeded = true; mergeBackgroundRestrictedPackages(restrictedPackages, ignoreOutput); }
         String denyOutput = shellManager.runShellCommandAndGetFullOutput(
                 "cmd appops query-op --user current " + BACKGROUND_RESTRICTION_OP + " deny");
-        if (denyOutput != null) {
-            querySucceeded = true;
-            mergeBackgroundRestrictedPackages(restrictedPackages, denyOutput);
-        }
-
+        if (denyOutput != null) { querySucceeded = true; mergeBackgroundRestrictedPackages(restrictedPackages, denyOutput); }
         return new BackgroundRestrictionState(querySucceeded ? restrictedPackages : fallbackPackages, querySucceeded);
     }
-
     private void mergeBackgroundRestrictedPackages(Set<String> packages, String output) {
-        if (output == null || output.trim().isEmpty()) {
-            return;
-        }
-
+        if (output == null || output.trim().isEmpty()) return;
         Matcher matcher = PACKAGE_NAME_PATTERN.matcher(output);
-        while (matcher.find()) {
-            packages.add(matcher.group());
-        }
+        while (matcher.find()) packages.add(matcher.group());
     }
-
-    private void applyBackgroundRestrictionState(AppModel model, Set<String> desiredPackages,
-            BackgroundRestrictionState actualState) {
+    private void applyBackgroundRestrictionState(AppModel model, Set<String> desiredPackages, BackgroundRestrictionState actualState) {
         boolean desired = desiredPackages.contains(model.getPackageName());
         model.setBackgroundRestrictionDesired(desired);
         model.setBackgroundRestrictionActualKnown(actualState.querySucceeded);
-        if (actualState.querySucceeded) {
-            model.setBackgroundRestrictionActual(actualState.restrictedPackages.contains(model.getPackageName()));
-        } else {
-            model.setBackgroundRestrictionActual(desired);
-        }
+        if (actualState.querySucceeded) model.setBackgroundRestrictionActual(actualState.restrictedPackages.contains(model.getPackageName()));
+        else model.setBackgroundRestrictionActual(desired);
     }
-
     private Set<String> sanitizeBackgroundRestrictionTargets(Set<String> targetPackages) {
         Set<String> desiredPackages = new HashSet<>();
-        if (targetPackages == null) {
-            return desiredPackages;
-        }
+        if (targetPackages == null) return desiredPackages;
         for (String packageName : targetPackages) {
-            if (packageName != null && !packageName.isEmpty() && !packageName.equals(context.getPackageName())) {
+            if (packageName != null && !packageName.isEmpty() && !packageName.equals(context.getPackageName()))
                 desiredPackages.add(packageName);
-            }
         }
         return desiredPackages;
     }
-
-    private void logRestrictionResult(String packageName, String action,
-            ShellManager.ShellResult appOpsResult, ShellManager.ShellResult forceStopResult) {
-        StringBuilder detail = new StringBuilder()
-                .append("appops=")
-                .append(formatShellOutcome(appOpsResult));
-        if (forceStopResult != null) {
-            detail.append(" force-stop=").append(formatShellOutcome(forceStopResult));
-        }
-        String outcome = appOpsResult != null && appOpsResult.succeeded()
-                && (forceStopResult == null || forceStopResult.succeeded())
-                        ? "ok"
-                        : "failed";
+    private void logRestrictionResult(String packageName, String action, ShellManager.ShellResult appOpsResult, ShellManager.ShellResult forceStopResult) {
+        StringBuilder detail = new StringBuilder().append("appops=").append(formatShellOutcome(appOpsResult));
+        if (forceStopResult != null) detail.append(" force-stop=").append(formatShellOutcome(forceStopResult));
+        String outcome = appOpsResult != null && appOpsResult.succeeded() && (forceStopResult == null || forceStopResult.succeeded()) ? "ok" : "failed";
         BackgroundRestrictionLog.log(context, packageName, action, outcome, detail.toString());
     }
-
-    private void logRestrictionVerification(String packageName, String action, BackgroundRestrictionState state,
-            boolean desiredRestricted) {
+    private void logRestrictionVerification(String packageName, String action, BackgroundRestrictionState state, boolean desiredRestricted) {
         if (!state.querySucceeded) {
             BackgroundRestrictionLog.log(context, packageName, action, "verify-unavailable", "AppOps query failed");
             return;
@@ -808,70 +872,44 @@ public class BackgroundAppManager {
         boolean isRestricted = state.restrictedPackages.contains(packageName);
         BackgroundRestrictionLog.log(context, packageName, action,
                 desiredRestricted == isRestricted ? "verified" : "verify-failed",
-                "expected=" + (desiredRestricted ? "restricted" : "allowed")
-                        + " actual=" + (isRestricted ? "restricted" : "allowed"));
+                "expected=" + (desiredRestricted ? "restricted" : "allowed") + " actual=" + (isRestricted ? "restricted" : "allowed"));
     }
-
     private String formatShellOutcome(ShellManager.ShellResult result) {
-        if (result == null) {
-            return "n/a";
-        }
+        if (result == null) return "n/a";
         StringBuilder detail = new StringBuilder(result.succeeded() ? "ok" : "failed");
-        if (!result.output().isEmpty()) {
-            detail.append("[").append(result.output()).append("]");
-        } else if (!result.succeeded() && result.exitCode() >= 0) {
-            detail.append("[exit=").append(result.exitCode()).append("]");
-        }
+        if (!result.output().isEmpty()) detail.append("[").append(result.output()).append("]");
+        else if (!result.succeeded() && result.exitCode() >= 0) detail.append("[exit=").append(result.exitCode()).append("]");
         return detail.toString();
     }
-
-    public String getBackgroundRestrictionLogText() {
-        return BackgroundRestrictionLog.readDisplayText(context);
-    }
-
-    public void clearBackgroundRestrictionLog() {
-        BackgroundRestrictionLog.clear(context);
-    }
+    public String getBackgroundRestrictionLogText() { return BackgroundRestrictionLog.readDisplayText(context); }
+    public void clearBackgroundRestrictionLog() { BackgroundRestrictionLog.clear(context); }
 
     private static final class BackgroundRestrictionState {
         private final Set<String> restrictedPackages;
         private final boolean querySucceeded;
-
         private BackgroundRestrictionState(Set<String> restrictedPackages, boolean querySucceeded) {
             this.restrictedPackages = restrictedPackages;
             this.querySucceeded = querySucceeded;
         }
     }
 
-    // Toggle whitelist status for a package
     public boolean toggleWhitelist(String packageName) {
         Set<String> whitelisted = getWhitelistedApps();
         boolean isNowWhitelisted;
-        if (whitelisted.contains(packageName)) {
-            whitelisted.remove(packageName);
-            isNowWhitelisted = false;
-        } else {
-            whitelisted.add(packageName);
-            isNowWhitelisted = true;
-        }
+        if (whitelisted.contains(packageName)) { whitelisted.remove(packageName); isNowWhitelisted = false; }
+        else { whitelisted.add(packageName); isNowWhitelisted = true; }
         saveWhitelistedApps(whitelisted);
         return isNowWhitelisted;
     }
 
-    // Kill specified packages using shell
     public void killPackages(List<String> packageNames, Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
             shellManager.checkShellPermissions();
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
-
         if (packageNames == null || packageNames.isEmpty()) {
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
         long totalKb = 0;
@@ -879,167 +917,101 @@ public class BackgroundAppManager {
         for (String pkg : packageNames) {
             long appRamKb = 0;
             for (AppModel app : currentAppsList) {
-                if (app.getPackageName().equals(pkg)) {
-                    appRamKb = app.getAppRamBytes();
-                    break;
-                }
+                if (app.getPackageName().equals(pkg)) { appRamKb = app.getAppRamBytes(); break; }
             }
-            if (appRamKb > 0) {
-                recoveredKbByPackage.put(pkg, appRamKb);
-                totalKb += appRamKb;
-            }
+            if (appRamKb > 0) { recoveredKbByPackage.put(pkg, appRamKb); totalKb += appRamKb; }
         }
-
-        String command = packageNames.stream()
-                .map(pkg -> "am force-stop " + pkg)
-                .collect(Collectors.joining("; "));
+        String command = packageNames.stream().map(pkg -> "am force-stop " + pkg).collect(Collectors.joining("; "));
         final long finalTotalKb = totalKb;
         final List<String> packagesToLog = new ArrayList<>(packageNames);
         final Map<String, Long> recoveredToLog = new HashMap<>(recoveredKbByPackage);
         shellManager.runShellCommand(command, () -> {
             removeAudioProtection(new HashSet<>(packagesToLog));
             executor.execute(() -> recordSuccessfulKills(packagesToLog, recoveredToLog));
-            String message = "Free up " + formatMemorySize(finalTotalKb);
-            Toast.makeText(context, message, Toast.LENGTH_LONG).show();
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            Toast.makeText(context, "Free up " + formatMemorySize(finalTotalKb), Toast.LENGTH_LONG).show();
+            if (onComplete != null) onComplete.run();
         }, () -> {
             Toast.makeText(context, "Failed to kill selected apps", Toast.LENGTH_SHORT).show();
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            if (onComplete != null) onComplete.run();
         });
-
     }
 
-    // Kill a single app by package name
     public void killApp(String packageName, Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
             shellManager.checkShellPermissions();
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
         if (packageName == null || packageName.isEmpty()) {
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
-        // Find the app's RAM before killing
         long appRamBytes = 0;
         for (AppModel app : currentAppsList) {
-            if (app.getPackageName().equals(packageName)) {
-                appRamBytes = app.getAppRamBytes();
-                break;
-            }
+            if (app.getPackageName().equals(packageName)) { appRamBytes = app.getAppRamBytes(); break; }
         }
         final String packageToKill = packageName;
         final Map<String, Long> recoveredKbByPackage = new HashMap<>();
-        if (appRamBytes > 0) {
-            recoveredKbByPackage.put(packageToKill, appRamBytes);
-        }
+        if (appRamBytes > 0) recoveredKbByPackage.put(packageToKill, appRamBytes);
         final long finalAppRamBytes = appRamBytes;
         shellManager.runShellCommand("am force-stop " + packageToKill, () -> {
             removeAudioProtection(Collections.singleton(packageToKill));
             executor.execute(() -> recordSuccessfulKills(Collections.singletonList(packageToKill), recoveredKbByPackage));
-            if (finalAppRamBytes > 0) {
-                String message = "Free up " + formatMemorySize(finalAppRamBytes);
-                Toast.makeText(context, message, Toast.LENGTH_LONG).show();
-            }
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            if (finalAppRamBytes > 0)
+                Toast.makeText(context, "Free up " + formatMemorySize(finalAppRamBytes), Toast.LENGTH_LONG).show();
+            if (onComplete != null) onComplete.run();
         }, () -> {
             Toast.makeText(context, "Failed to stop " + packageName, Toast.LENGTH_SHORT).show();
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            if (onComplete != null) onComplete.run();
         });
     }
 
-    // Uninstall an app using shell command
     public void uninstallPackage(String packageName, Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
             shellManager.checkShellPermissions();
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
         if (packageName == null || packageName.isEmpty()) {
-            if (onComplete != null) {
-                handler.post(onComplete);
-            }
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
-
-        String command = "pm uninstall " + packageName;
-        shellManager.runShellCommand(command, () -> {
+        shellManager.runShellCommand("pm uninstall " + packageName, () -> {
             Toast.makeText(context, "Uninstall command sent for " + packageName, Toast.LENGTH_SHORT).show();
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            if (onComplete != null) onComplete.run();
         }, () -> {
             Toast.makeText(context, "Failed to uninstall " + packageName, Toast.LENGTH_SHORT).show();
-            if (onComplete != null) {
-                onComplete.run();
-            }
+            if (onComplete != null) onComplete.run();
         });
     }
 
-    // Toggle visibility of system apps
-    public void setShowSystemApps(boolean show) {
-        this.showSystemApps = show;
-    }
-
-    // Toggle visibility of persistent apps
-    public void setShowPersistentApps(boolean show) {
-        this.showPersistentApps = show;
-    }
+    public void setShowSystemApps(boolean show) { this.showSystemApps = show; }
+    public void setShowPersistentApps(boolean show) { this.showPersistentApps = show; }
 
     public void clearCaches(Runnable onComplete) {
         if (!shellManager.hasAnyShellPermission()) {
-            if (onComplete != null)
-                handler.post(onComplete);
+            if (onComplete != null) handler.post(onComplete);
             return;
         }
-
-        executor.execute(() -> {
-            // Standard Android command to trim caches to 0
-            shellManager.runShellCommand("pm trim-caches 4096G", () -> {
-                Toast.makeText(context, "Caches cleared", Toast.LENGTH_SHORT).show();
-                if (onComplete != null)
-                    onComplete.run();
-            }, () -> {
-                Toast.makeText(context, "Failed to clear caches", Toast.LENGTH_SHORT).show();
-                if (onComplete != null)
-                    onComplete.run();
-            });
-        });
+        executor.execute(() -> shellManager.runShellCommand("pm trim-caches 4096G", () -> {
+            Toast.makeText(context, "Caches cleared", Toast.LENGTH_SHORT).show();
+            if (onComplete != null) onComplete.run();
+        }, () -> {
+            Toast.makeText(context, "Failed to clear caches", Toast.LENGTH_SHORT).show();
+            if (onComplete != null) onComplete.run();
+        }));
     }
 
     private void recordSuccessfulKills(List<String> packageNames, Map<String, Long> recoveredKbByPackage) {
-        if (packageNames == null || packageNames.isEmpty()) {
-            return;
-        }
-
+        if (packageNames == null || packageNames.isEmpty()) return;
         com.northmendo.Appzuku.db.AppStatsDao appStatsDao =
                 com.northmendo.Appzuku.db.AppDatabase.getInstance(context).appStatsDao();
         PackageManager packageManager = context.getPackageManager();
         long now = System.currentTimeMillis();
-
-        Set<String> uniquePackages = new HashSet<>(packageNames);
-        for (String packageName : uniquePackages) {
-            if (packageName == null || packageName.isEmpty()) {
-                continue;
-            }
-
+        for (String packageName : new HashSet<>(packageNames)) {
+            if (packageName == null || packageName.isEmpty()) continue;
             com.northmendo.Appzuku.db.AppStats stats = appStatsDao.getStats(packageName);
             String appName = resolveInstalledAppName(packageManager, packageName);
-
             if (stats == null) {
                 stats = new com.northmendo.Appzuku.db.AppStats(packageName);
                 stats.appName = appName;
@@ -1048,13 +1020,9 @@ public class BackgroundAppManager {
                     && appName != null && !appName.trim().isEmpty()) {
                 appStatsDao.updateAppName(packageName, appName);
             }
-
             appStatsDao.incrementKill(packageName, now);
-
             long recoveredKb = recoveredKbByPackage != null ? recoveredKbByPackage.getOrDefault(packageName, 0L) : 0L;
-            if (recoveredKb > 0) {
-                appStatsDao.addRecoveredKb(packageName, recoveredKb);
-            }
+            if (recoveredKb > 0) appStatsDao.addRecoveredKb(packageName, recoveredKb);
         }
     }
 
@@ -1062,17 +1030,11 @@ public class BackgroundAppManager {
         try {
             ApplicationInfo appInfo = packageManager.getApplicationInfo(packageName, 0);
             CharSequence label = packageManager.getApplicationLabel(appInfo);
-            if (label != null) {
-                return label.toString();
-            }
-        } catch (PackageManager.NameNotFoundException ignored) {
-        }
+            if (label != null) return label.toString();
+        } catch (PackageManager.NameNotFoundException ignored) {}
         return null;
     }
 
-    /**
-     * Updates the home screen widget to reflect current RAM state.
-     */
     private void updateWidget() {
         try {
             AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(context);
@@ -1081,8 +1043,6 @@ public class BackgroundAppManager {
             for (int appWidgetId : appWidgetIds) {
                 AppzukuWidget.updateAppWidget(context, appWidgetManager, appWidgetId);
             }
-        } catch (Exception ignored) {
-            // Widget may not exist or other issue - fail silently
-        }
+        } catch (Exception ignored) {}
     }
 }
